@@ -19,4 +19,6 @@ add_custom_target(run-sniffer
     COMMAND sniffer
     DEPENDS sniffer
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    USES_TERMINAL
+    VERBATIM
 )
