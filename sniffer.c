@@ -124,6 +124,10 @@ static void got_packet(u_char *args, const struct pcap_pkthdr *header, const u_c
     tcp = (struct sniff_tcp*)(packet + size_ethernet_hdr + size_ip_hdr);
     size_tcp_hdr = TH_OFF(tcp) * 4;
     payload_offset = size_ethernet_hdr + size_ip_hdr + size_tcp_hdr;
+    if (header->caplen < payload_offset) {
+        // Truncated capture: no payload (and the subtraction below would wrap)
+        return;
+    }
     payload_length = header->caplen - payload_offset;
 
     if (encrypted || file_upload) {
@@ -138,13 +142,14 @@ static void got_packet(u_char *args, const struct pcap_pkthdr *header, const u_c
         }
     } else {
         payload = (char *)(packet + payload_offset);
-        decoded_payload = malloc(payload_length);
+        decoded_payload = malloc(payload_length + 1); // + 1 for '\0'
         stored_packet_header = malloc(sizeof(struct pcap_pkthdr));
         stored_packet = malloc(header->caplen);
         if (decoded_payload == NULL || stored_packet_header == NULL || stored_packet == NULL) {
             fprintf(stderr, "malloc: %s\n", strerror(errno));
         } else {
-            strncpy(decoded_payload, payload, payload_length);
+            memcpy(decoded_payload, payload, payload_length);
+            decoded_payload[payload_length] = '\0'; // strtok/strstr need it
             memcpy(stored_packet_header, header, sizeof(struct pcap_pkthdr));
             memcpy(stored_packet, packet, header->caplen);
         }
@@ -153,8 +158,8 @@ static void got_packet(u_char *args, const struct pcap_pkthdr *header, const u_c
 
 static void sniff_packets(void)
 {
-    char errbuf[PCAP_ERRBUF_SIZE], ip_addr[IPV4_ADDR_LEN], *loopback_iface,
-        *curr, *body, *username, *password, *request_str, *request_str_copy = NULL,
+    char errbuf[PCAP_ERRBUF_SIZE], ip_addr[IPV4_ADDR_LEN], *loopback_iface = NULL,
+        *curr, *body = NULL, *username, *password, *request_str, *request_str_copy = NULL,
         *boundary_start, *boundary_end, *boundary = NULL, *username_end,
         *password_end, *username_copy = NULL, *password_copy = NULL,
         *username_stripped = NULL, *password_stripped = NULL;
@@ -182,8 +187,13 @@ static void sniff_packets(void)
         if (strcmp(iface->name, "any") == 0) {
             continue;
         }
-        pcap_address = iface->addresses->next;
-        if (pcap_address != NULL && pcap_address->addr->sa_family == AF_INET) {
+        // Check every address: interfaces can have none, and the IPv4 one
+        // isn't always second in the list
+        for (pcap_address = iface->addresses; pcap_address != NULL;
+                pcap_address = pcap_address->next) {
+            if (pcap_address->addr == NULL || pcap_address->addr->sa_family != AF_INET) {
+                continue;
+            }
             inet_ntop(AF_INET, &((struct sockaddr_in *) pcap_address->addr)->sin_addr,
                 ip_addr, IPV4_ADDR_LEN);
             if (strcmp(ip_addr, "127.0.0.1") == 0) {
@@ -197,8 +207,15 @@ static void sniff_packets(void)
                 break;
             }
         }
+        if (loopback_iface != NULL) {
+            break;
+        }
     }
     pcap_freealldevs(ifaces);
+    if (loopback_iface == NULL) {
+        fprintf(stderr, "No interface with address 127.0.0.1 found\n");
+        exit(1);
+    }
 
     if (file_upload) {
         count = 2;
@@ -260,6 +277,10 @@ static void sniff_packets(void)
                 content_type = memmem(payloads[1],
                     payload_lengths[1],
                     (unsigned char *) "Content-Type", strlen("Content-Type"));
+                if (content_type == NULL) {
+                    fprintf(stderr, "Content-Type not found in second packet\n");
+                    goto cleanup;
+                }
                 content_type[0] = '\0';
                 request_str_copy = malloc(payload_lengths[0] + strlen(
                     (char *) payloads[1]) + 1);
@@ -273,17 +294,34 @@ static void sniff_packets(void)
                 request_str = request_str_copy;
             } else {
                 content_type = memmem(payload, payload_lengths[0],
-                    (unsigned char *) "Content-Type", strlen("Content-Type"));
+                    (unsigned char *) "Content-Type: multipart/form-data",
+                    strlen("Content-Type: multipart/form-data"));
+                if (content_type == NULL) {
+                    fprintf(stderr, "multipart Content-Type not found\n");
+                    goto cleanup;
+                }
                 content_type += strlen("Content-Type: multipart/form-data");
                 second_content_type = memmem(content_type,
                     payload_lengths[0] - (content_type - payload),
                     (unsigned char *) "Content-Type", strlen("Content-Type"));
+                if (second_content_type == NULL) {
+                    fprintf(stderr, "second Content-Type not found\n");
+                    goto cleanup;
+                }
                 second_content_type[0] = '\0';
                 request_str = (char *) payload;
             }
             boundary_start = strstr(request_str, "Content-Type: multipart/form-data; boundary=");
+            if (boundary_start == NULL) {
+                fprintf(stderr, "multipart boundary not found\n");
+                goto cleanup;
+            }
             boundary_start += strlen("Content-Type: multipart/form-data; boundary=");
             boundary_end = strstr(boundary_start, "\n");
+            if (boundary_end == NULL) {
+                fprintf(stderr, "end of multipart boundary not found\n");
+                goto cleanup;
+            }
             boundary_length = boundary_end - boundary_start;
             boundary = malloc(boundary_length + 3);
             if (boundary == NULL) {
@@ -291,10 +329,19 @@ static void sniff_packets(void)
                 goto cleanup;
             }
             strcpy(boundary, "--");
-            strncpy(boundary + 2, boundary_start, boundary_length);
+            memcpy(boundary + 2, boundary_start, boundary_length);
+            boundary[boundary_length + 2] = '\0'; // used with strstr below
             username = strstr(request_str, "Content-Disposition: form-data; name=\"username\"");
+            if (username == NULL) {
+                fprintf(stderr, "username field not found\n");
+                goto cleanup;
+            }
             username += strlen("Content-Disposition: form-data; name=\"username\"");
             username_end = strstr(username, boundary);
+            if (username_end == NULL) {
+                fprintf(stderr, "end of username field not found\n");
+                goto cleanup;
+            }
             username_length = username_end - username;
             username_copy = malloc(username_length);
             if (username_copy == NULL) {
@@ -303,8 +350,16 @@ static void sniff_packets(void)
             }
             strncpy(username_copy, username, username_length);
             password = strstr(request_str, "Content-Disposition: form-data; name=\"password\"");
+            if (password == NULL) {
+                fprintf(stderr, "password field not found\n");
+                goto cleanup;
+            }
             password += strlen("Content-Disposition: form-data; name=\"password\"");
             password_end = strstr(password, boundary);
+            if (password_end == NULL) {
+                fprintf(stderr, "end of password field not found\n");
+                goto cleanup;
+            }
             password_length = password_end - password;
             password_copy = malloc(password_length);
             if (password_copy == NULL) {
@@ -312,7 +367,7 @@ static void sniff_packets(void)
                 goto cleanup;
             }
             strncpy(password_copy, password, password_length);
-            username_stripped = calloc(username_length, sizeof(char));
+            username_stripped = calloc(username_length + 1, sizeof(char)); // + 1 for '\0'
             if (username_stripped == NULL) {
                 fprintf(stderr, "calloc: %s\n", strerror(errno));
                 goto cleanup;
@@ -324,7 +379,7 @@ static void sniff_packets(void)
                     ++stripped_i;
                 }
             }
-            password_stripped = calloc(password_length, sizeof(char));
+            password_stripped = calloc(password_length + 1, sizeof(char)); // + 1 for '\0'
             if (password_stripped == NULL) {
                 fprintf(stderr, "calloc: %s\n", strerror(errno));
                 goto cleanup;
@@ -339,13 +394,25 @@ static void sniff_packets(void)
             printf("username = %s\n", username_stripped);
             printf("password = %s\n", password_stripped);
         } else {
+            if (decoded_payload == NULL) {
+                fprintf(stderr, "no payload was captured\n");
+                goto cleanup;
+            }
             curr = strtok(decoded_payload, "\n");
             while (curr != NULL) {
                 body = curr;
                 curr = strtok(NULL, "\n");
             }
+            if (body == NULL || strncmp(body, "username=", strlen("username=")) != 0) {
+                fprintf(stderr, "username not found in request body\n");
+                goto cleanup;
+            }
             username = body + strlen("username=");
             password = strstr(body, "&password=");
+            if (password == NULL) {
+                fprintf(stderr, "password not found in request body\n");
+                goto cleanup;
+            }
             username_length = password - username;
             username[username_length] = '\0';
             password += strlen("&password=");
@@ -355,7 +422,7 @@ static void sniff_packets(void)
 
             dumper = pcap_dump_open(handle, "data.pcap");
             if (dumper == NULL) {
-                fprintf(stderr, "pcap_dump_open: %s\n", errbuf);
+                fprintf(stderr, "pcap_dump_open: %s\n", pcap_geterr(handle));
                 goto cleanup;
             }
             pcap_dump((u_char *) dumper, stored_packet_header, stored_packet);
