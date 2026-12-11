@@ -40,6 +40,27 @@ cmake --build build [--config Debug] --target run-sniffer
 
 Visit http://127.0.0.1:5000 on a web browser, and enter any login credentials (it doesn't matter what they are). Once you hit "Submit", you will be shown a success page. Check the second terminal and you should see the credentials you just entered.
 
+To do the same from the command line with `curl`:
+
+```
+# Log in (same as submitting the form). -c saves the auth_token cookie to cookies.txt
+curl -c cookies.txt -d username=alice -d password=hunter2 http://127.0.0.1:5000/
+
+# Log in with FILE_UPLOAD=1 (the form is then sent as multipart/form-data)
+curl -c cookies.txt -F username=alice -F password=hunter2 -F filename=@data.pcap http://127.0.0.1:5000/
+
+# Log in again with the saved cookie (JWT) instead of a username and password
+curl -b cookies.txt http://127.0.0.1:5000/
+
+# Log out (expires the cookie)
+curl -b cookies.txt -c cookies.txt http://127.0.0.1:5000/logout
+
+# Same as the "Send JSON" button
+curl -H "Content-Type: application/json" -d '{"x": 5, "y": 6}' http://127.0.0.1:5000/testjson
+```
+
+- With `encrypt`, use `https://` instead of `http://` and add `-k`, since the certificate is self-signed
+
 If you want to see what encrypted data looks like, add `encrypt` as an argument to both python3 commands, and run them again, e.g.
 
 ```
